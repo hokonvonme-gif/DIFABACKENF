@@ -11,7 +11,7 @@
  *  4. Marketplace
  *  5. Certification Qualité
  *  6. Transport & Logistique (+ Socket.io GPS temps réel) — inclut le Module 11
- *  7. Intelligence Artificielle (chatbot Gemini appelé directement en REST,
+ *  7. Intelligence Artificielle (chatbot Groq openai/gpt-oss-120b, multi-clés,
  *     plus de microservice Python séparé — tout est ici)
  *  8. Statistiques & Analytics
  *  9. Paiement (PayStack + squelette Mobile Money)
@@ -23,7 +23,7 @@
  *
  * Démarrage :
  *   npm install
- *   cp .env.example .env   # renseigne au moins DATABASE_URL et GEMINI_API_KEY
+ *   cp .env.example .env   # renseigne au moins DATABASE_URL et GROQ_API_KEY(S)
  *   node server.js
  * ============================================================================
  */
@@ -107,32 +107,37 @@ const OTP_TTL_SECONDS = 5 * 60; // 5 minutes
 const ACCESS_TOKEN_EXPIRES = process.env.JWT_ACCESS_EXPIRES || '15m';
 const REFRESH_TOKEN_DAYS = 30;
 const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || 'changez_moi_en_prod';
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
-/** Rotation de clés Gemini (comme ESP32) — GEMINI_API_KEYS ou GEMINI_API_KEY(_2.._5) */
-function loadGeminiKeys() {
+/** Rotation de clés Groq (comme ESP32) — GROQ_API_KEYS ou GROQ_API_KEY(_2.._10) */
+function loadGroqKeys() {
   const keys = [];
-  if (process.env.GEMINI_API_KEYS) {
-    process.env.GEMINI_API_KEYS.split(/[,;\s]+/)
+  if (process.env.GROQ_API_KEYS) {
+    process.env.GROQ_API_KEYS.split(/[,;\s]+/)
       .map((k) => k.trim())
       .filter(Boolean)
       .forEach((k) => keys.push(k));
   }
   for (const name of [
-    'GEMINI_API_KEY',
-    'GEMINI_API_KEY_1',
-    'GEMINI_API_KEY_2',
-    'GEMINI_API_KEY_3',
-    'GEMINI_API_KEY_4',
-    'GEMINI_API_KEY_5',
+    'GROQ_API_KEY',
+    'GROQ_API_KEY_1',
+    'GROQ_API_KEY_2',
+    'GROQ_API_KEY_3',
+    'GROQ_API_KEY_4',
+    'GROQ_API_KEY_5',
+    'GROQ_API_KEY_6',
+    'GROQ_API_KEY_7',
+    'GROQ_API_KEY_8',
+    'GROQ_API_KEY_9',
+    'GROQ_API_KEY_10',
   ]) {
     const v = process.env[name];
     if (v && v.trim() && !keys.includes(v.trim())) keys.push(v.trim());
   }
   return keys;
 }
-const GEMINI_API_KEYS = loadGeminiKeys();
-let geminiKeyIndex = 0;
+const GROQ_API_KEYS = loadGroqKeys();
+let groqKeyIndex = 0;
 
 const USER_ROLES = [
   'agriculteur',
@@ -160,10 +165,10 @@ function validateStartupConfig() {
         'génère une vraie valeur avec `openssl rand -hex 32`.',
     );
   }
-  if (GEMINI_API_KEYS.length === 0) {
-    problems.push('Aucune clé Gemini (GEMINI_API_KEY ou GEMINI_API_KEYS) — le chatbot ne fonctionnera pas.');
+  if (GROQ_API_KEYS.length === 0) {
+    problems.push('Aucune clé Groq (GROQ_API_KEY ou GROQ_API_KEYS) — le chatbot ne fonctionnera pas.');
   } else {
-    console.log(`[Config] ${GEMINI_API_KEYS.length} clé(s) Gemini chargée(s) (rotation active).`);
+    console.log(`[Config] ${GROQ_API_KEYS.length} clé(s) Groq chargée(s) (rotation active, modèle ${GROQ_MODEL}).`);
   }
 
   if (problems.length > 0) {
@@ -4206,7 +4211,7 @@ router.post(
 );
 
 // ============================================================================
-// MODULE 7 — INTELLIGENCE ARTIFICIELLE (Gemini, appelé directement en REST)
+// MODULE 7 — INTELLIGENCE ARTIFICIELLE (Groq openai/gpt-oss-120b, multi-clés)
 // ============================================================================
 
 const LANG_NAMES = {
@@ -4222,7 +4227,7 @@ const LANG_NAMES = {
   kbp: 'Kabɩyɛ (Kabiyè)',
 };
 
-function buildGeminiSystemPrompt(langCode) {
+function buildGroqSystemPrompt(langCode) {
   const code = (langCode || 'fr').split('-')[0].toLowerCase();
   const langName = LANG_NAMES[code] || LANG_NAMES.fr;
 
@@ -4252,8 +4257,8 @@ Sois concis, pratique, et adapté aux réalités du Togo.
 Si la question dépasse ton champ, invite poliment à contacter un agronome Difa via l'application.`;
 }
 
-/** Nettoie le markdown et caractères indésirables des réponses Gemini */
-function cleanGeminiResponse(input) {
+/** Nettoie le markdown et caractères indésirables des réponses Groq */
+function cleanGroqResponse(input) {
   if (!input || typeof input !== 'string') return input || '';
   let s = input;
   s = s.replace(/\*\*\*(.*?)\*\*\*/gs, '$1');
@@ -4278,58 +4283,65 @@ function cleanGeminiResponse(input) {
 const chatHistories = new Map();
 
 /**
- * Appelle Gemini en tournant les clés (429 / 401 / 403 / erreur réseau → clé suivante).
- * Même logique que le firmware ESP32 (geminiKeyIndex + continue).
+ * Appelle Groq (OpenAI-compatible) en tournant les clés (429 / 401 / 403 / réseau → clé suivante).
+ * Même logique que le firmware ESP32 (rotation + continue).
+ * messages : [{ role: 'system'|'user'|'assistant', content: string }, ...]
  */
-async function callGeminiWithRotation(contents) {
-  if (GEMINI_API_KEYS.length === 0) {
-    const err = new Error('NO_GEMINI_KEYS');
-    err.code = 'NO_GEMINI_KEYS';
+async function callGroqWithRotation(messages) {
+  if (GROQ_API_KEYS.length === 0) {
+    const err = new Error('NO_GROQ_KEYS');
+    err.code = 'NO_GROQ_KEYS';
     throw err;
   }
 
-  // Un seul modèle : GEMINI_MODEL (défaut gemini-flash-latest)
-  const model = GEMINI_MODEL;
+  const model = GROQ_MODEL;
   let lastError = null;
-  const attempts = GEMINI_API_KEYS.length;
+  const attempts = GROQ_API_KEYS.length;
 
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const apiKey = GEMINI_API_KEYS[geminiKeyIndex];
-    geminiKeyIndex = (geminiKeyIndex + 1) % GEMINI_API_KEYS.length;
-
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    const apiKey = GROQ_API_KEYS[groqKeyIndex];
+    groqKeyIndex = (groqKeyIndex + 1) % GROQ_API_KEYS.length;
 
     try {
       const response = await axios.post(
-        url,
+        'https://api.groq.com/openai/v1/chat/completions',
         {
-          contents,
-          generationConfig: { temperature: 0.6, maxOutputTokens: 1024 },
+          model,
+          messages,
+          temperature: 0.6,
+          max_tokens: 2048,
+          top_p: 0.9,
         },
-        { timeout: 60000 }, // 60 s — cold start + génération
+        {
+          timeout: 60000,
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+        },
       );
 
       const replyText =
-        response.data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+        response.data?.choices?.[0]?.message?.content ||
         "Désolé, je n'ai pas pu générer de réponse.";
 
-      console.log(`[Gemini] OK modèle=${model} clé #${attempt + 1}/${attempts}`);
+      console.log(`[Groq] OK modèle=${model} clé #${attempt + 1}/${attempts}`);
       return replyText;
     } catch (err) {
       lastError = err;
       const status = err.response?.status;
       const detail = err.response?.data?.error?.message || err.response?.data || err.message;
       console.error(
-        `[Gemini] échec modèle=${model} clé #${attempt + 1}/${attempts} (HTTP ${status || 'réseau'}) :`,
+        `[Groq] échec modèle=${model} clé #${attempt + 1}/${attempts} (HTTP ${status || 'réseau'}) :`,
         typeof detail === 'string' ? detail : JSON.stringify(detail),
       );
-      // Quota / auth / rate-limit / réseau → essayer la clé suivante
+      // 429 / 401 / 403 / réseau → clé suivante (comme ESP32)
       continue;
     }
   }
 
-  const e = new Error('ALL_GEMINI_KEYS_FAILED');
-  e.code = 'ALL_GEMINI_KEYS_FAILED';
+  const e = new Error('ALL_GROQ_KEYS_FAILED');
+  e.code = 'ALL_GROQ_KEYS_FAILED';
   e.cause = lastError;
   throw e;
 }
@@ -4340,7 +4352,7 @@ router.post(
   // Tous les profils peuvent utiliser l'assistant (pas seulement agriculteur)
   requireRole('agriculteur', 'agronome', 'acheteur', 'restaurant', 'transporteur', 'admin'),
   asyncHandler(async (req, res) => {
-    if (GEMINI_API_KEYS.length === 0) {
+    if (GROQ_API_KEYS.length === 0) {
       return res.status(503).json({
         message: "L'assistant est temporairement indisponible. Réessayez plus tard.",
       });
@@ -4374,37 +4386,29 @@ router.post(
     const historyKey = String(sid);
     const history = chatHistories.get(historyKey) || [];
 
-    const systemPrompt = buildGeminiSystemPrompt(lang);
+    const systemPrompt = buildGroqSystemPrompt(lang);
 
-    const contents = [
-      { role: 'user', parts: [{ text: systemPrompt }] },
-      {
-        role: 'model',
-        parts: [
-          {
-            text:
-              'Compris. Je réponds dans la langue de l\'application, ou dans celle demandée par l\'utilisateur, en texte simple sans markdown.',
-          },
-        ],
-      },
+    // Format OpenAI/Groq : system + historique user/assistant + message courant
+    const messages = [
+      { role: 'system', content: systemPrompt },
       ...history,
-      { role: 'user', parts: [{ text: message }] },
+      { role: 'user', content: message },
     ];
 
     try {
-      let replyText = await callGeminiWithRotation(contents);
-      replyText = cleanGeminiResponse(replyText);
+      let replyText = await callGroqWithRotation(messages);
+      replyText = cleanGroqResponse(replyText);
 
-      history.push({ role: 'user', parts: [{ text: message }] });
-      history.push({ role: 'model', parts: [{ text: replyText }] });
+      history.push({ role: 'user', content: message });
+      history.push({ role: 'assistant', content: replyText });
       chatHistories.set(historyKey, history.slice(-20));
 
-      res.json({ reply: replyText, sessionId: sid, language: lang });
+      res.json({ reply: replyText, sessionId: sid, language: lang, model: GROQ_MODEL });
     } catch (err) {
-      console.error('[Gemini] toutes les clés ont échoué :', err.cause?.response?.data || err.message);
+      console.error('[Groq] toutes les clés ont échoué :', err.cause?.response?.data || err.message);
       res.status(502).json({
         message:
-          err.code === 'ALL_GEMINI_KEYS_FAILED'
+          err.code === 'ALL_GROQ_KEYS_FAILED'
             ? "L'assistant est temporairement indisponible. Réessayez dans quelques minutes."
             : "Impossible d'obtenir une réponse pour le moment. Réessayez.",
       });
@@ -6358,7 +6362,7 @@ app.get('/health', async (req, res) => {
       status: 'ok',
       database: 'connected',
       redis: redisClient ? 'configured' : 'fallback_memoire',
-      assistantAvailable: GEMINI_API_KEYS.length > 0,
+      assistantAvailable: GROQ_API_KEYS.length > 0,
       uptime: process.uptime(),
     });
   } catch (err) {
