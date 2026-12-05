@@ -1928,6 +1928,26 @@ router.post(
 );
 
 // ============================================================================
+
+// Config carte publique (trafic TomTom + sources de routage)
+router.get(
+  '/map/config',
+  asyncHandler(async (_req, res) => {
+    const tomtom = process.env.TOMTOM_API_KEY || '';
+    const trafficTilesUrl = tomtom
+      ? `https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?tileSize=256&key=${tomtom}`
+      : '';
+    res.json({
+      trafficTilesUrl,
+      routing: {
+        mapbox: Boolean(process.env.MAPBOX_TOKEN),
+        tomtom: Boolean(tomtom),
+        osrm: true,
+      },
+    });
+  }),
+);
+
 // MODULE 2 — GESTION DES UTILISATEURS
 // ============================================================================
 
@@ -3358,6 +3378,56 @@ async function osrmRoadRoute(lat1, lng1, lat2, lng2) {
   };
 }
 
+
+async function tomtomRoadRoute(lat1, lng1, lat2, lng2) {
+  const key = process.env.TOMTOM_API_KEY;
+  if (!key) return null;
+  const url =
+    `https://api.tomtom.com/routing/1/calculateRoute/` +
+    `${Number(lat1)},${Number(lng1)}:${Number(lat2)},${Number(lng2)}/json` +
+    `?key=${encodeURIComponent(key)}&traffic=true&travelMode=car&routeType=fastest` +
+    `&instructionsType=coded&language=fr-FR&sectionType=traffic`;
+  try {
+    const r = await axios.get(url, { timeout: 12000 });
+    const route = r.data?.routes?.[0];
+    if (!route?.legs?.length) return null;
+    const points = [];
+    for (const leg of route.legs) {
+      for (const p of leg.points || []) {
+        points.push([p.latitude, p.longitude]);
+      }
+    }
+    if (points.length < 2) return null;
+    const summary = route.summary || {};
+    // Étapes approximatives depuis guidance si dispo
+    const steps = [];
+    const guidance = route.guidance?.instructions || [];
+    for (const g of guidance) {
+      const pt = g.point || {};
+      steps.push({
+        type: String(g.maneuver || g.instructionType || 'continue').toLowerCase(),
+        modifier: '',
+        name: g.roadNumbers?.join(' ') || g.street || '',
+        distance: Math.round(g.routeOffsetInMeters || 0),
+        duration: 0,
+        lat: pt.latitude != null ? Number(pt.latitude) : null,
+        lng: pt.longitude != null ? Number(pt.longitude) : null,
+        instruction: g.message || g.combinedMessage || '',
+      });
+    }
+    return {
+      source: 'tomtom',
+      distanceKm: Math.round(((summary.lengthInMeters || 0) / 1000) * 100) / 100,
+      durationMin: Math.max(1, Math.round((summary.travelTimeInSeconds || 0) / 60)),
+      points: downsampleRoutePoints(points, 1500),
+      steps,
+    };
+  } catch (e) {
+    console.warn('[Routing] TomTom:', e.response?.status || e.message);
+    return null;
+  }
+}
+
 async function getRoadRoute(lat1, lng1, lat2, lng2) {
   const key = [lat1, lng1, lat2, lng2].map((x) => Number(x).toFixed(4)).join(',') + '|v2';
   const hit = routeCache.get(key);
@@ -3368,6 +3438,13 @@ async function getRoadRoute(lat1, lng1, lat2, lng2) {
       value = await mapboxRoadRoute(lat1, lng1, lat2, lng2);
     }
   } catch (_) {}
+  if (!value) {
+    try {
+      value = await tomtomRoadRoute(lat1, lng1, lat2, lng2);
+    } catch (e) {
+      console.warn('[Routing] TomTom chain:', e.message);
+    }
+  }
   if (!value) {
     try {
       value = await osrmRoadRoute(lat1, lng1, lat2, lng2);
