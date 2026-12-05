@@ -3224,10 +3224,42 @@ function haversineKm(lat1, lng1, lat2, lng2) {
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
-// Routage routier GRATUIT : OSRM (OpenStreetMap). Le serveur public de démonstration n'a pas de garantie
-// de service : pour un usage intensif, héberger son propre OSRM et changer ROUTING_URL.
+// Routage : Mapbox driving-traffic (si MAPBOX_TOKEN) → OSRM (ROUTING_URL) → ligne droite.
+// Mapbox : compte gratuit avec plafond mensuel (MAPBOX_MONTHLY_LIMIT, défaut 90000).
 const ROUTING_URL = (process.env.ROUTING_URL || 'https://router.project-osrm.org').replace(/\/$/, '');
 const routeCache = new Map();
+let _mapboxMonth = '';
+let _mapboxCount = 0;
+
+function downsampleRoutePoints(points, max = 1500) {
+  if (!points || points.length <= max) return points || [];
+  const k = Math.ceil(points.length / max);
+  const out = [];
+  for (let i = 0; i < points.length; i += k) out.push(points[i]);
+  const last = points[points.length - 1];
+  if (out.length && (out[out.length - 1][0] !== last[0] || out[out.length - 1][1] !== last[1])) out.push(last);
+  return out;
+}
+
+function extractOsrmStyleSteps(legs) {
+  const steps = [];
+  for (const leg of legs || []) {
+    for (const s of leg.steps || []) {
+      const loc = s.maneuver && s.maneuver.location;
+      steps.push({
+        type: (s.maneuver && s.maneuver.type) || '',
+        modifier: (s.maneuver && s.maneuver.modifier) || '',
+        name: s.name || '',
+        distance: Math.round(s.distance || 0),
+        duration: Math.round(s.duration || 0),
+        lat: loc ? Number(loc[1]) : null,
+        lng: loc ? Number(loc[0]) : null,
+        instruction: maneuverInstruction(s),
+      });
+    }
+  }
+  return steps;
+}
 
 function maneuverInstruction(step) {
   const m = step?.maneuver || {};
@@ -3261,68 +3293,105 @@ function maneuverInstruction(step) {
   return map[`${type}|${mod}`] || map[type] || (road ? `Continuez sur ${road}` : 'Continuez tout droit');
 }
 
-async function getRoadRoute(lat1, lng1, lat2, lng2) {
-  const key = [lat1, lng1, lat2, lng2].map((x) => Number(x).toFixed(4)).join(',') + '|steps';
-  const hit = routeCache.get(key);
-  if (hit && Date.now() - hit.at < 6 * 3600 * 1000) return hit.value;
-  try {
-    const url = `${ROUTING_URL}/route/v1/driving/${Number(lng1)},${Number(lat1)};${Number(lng2)},${Number(lat2)}` +
-      '?overview=full&geometries=geojson&alternatives=false&steps=true&annotations=false&continue_straight=true';
-    const r = await axios.get(url, {
-      timeout: 10000,
-      headers: { 'User-Agent': 'DifaBackend/1.0 (logistique agricole, Togo)' },
-    });
-    const rt = r.data?.routes?.[0];
-    if (r.data?.code === 'Ok' && rt?.geometry?.coordinates?.length) {
-      let pts = rt.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-      // Garde une géométrie dense pour un tracé proche d'une carte pro
-      if (pts.length > 1200) {
-        const step = Math.ceil(pts.length / 1200);
-        pts = pts.filter((_, i) => i % step === 0 || i === pts.length - 1);
-      }
-      const steps = [];
-      for (const leg of (rt.legs || [])) {
-        for (const s of (leg.steps || [])) {
-          const loc = s.maneuver?.location;
-          steps.push({
-            instruction: maneuverInstruction(s),
-            distanceM: Math.round(s.distance || 0),
-            durationS: Math.round(s.duration || 0),
-            type: s.maneuver?.type || '',
-            modifier: s.maneuver?.modifier || '',
-            name: s.name || '',
-            lat: loc ? Number(loc[1]) : null,
-            lng: loc ? Number(loc[0]) : null,
-          });
-        }
-      }
-      const value = {
-        source: 'road',
-        distanceKm: Math.round((rt.distance / 1000) * 10) / 10,
-        durationMin: Math.max(1, Math.round(rt.duration / 60)),
-        points: pts,
-        steps,
-      };
-      if (routeCache.size > 500) routeCache.delete(routeCache.keys().next().value);
-      routeCache.set(key, { at: Date.now(), value });
-      return value;
-    }
-  } catch (e) {
-    console.warn('[Route] Service de routage indisponible, estimation en ligne droite :', e.message);
+async function mapboxQuotaOk() {
+  if (!process.env.MAPBOX_TOKEN) return false;
+  const limit = Number(process.env.MAPBOX_MONTHLY_LIMIT) || 90000;
+  const month = new Date().toISOString().slice(0, 7);
+  if (_mapboxMonth !== month) {
+    _mapboxMonth = month;
+    _mapboxCount = 0;
   }
-  const km = Math.round(haversineKm(Number(lat1), Number(lng1), Number(lat2), Number(lng2)) * 1.3 * 10) / 10;
-  const speed = await getCommissionPct('transport_speed_kmh', 30);
+  return _mapboxCount < limit;
+}
+
+async function mapboxRoadRoute(lat1, lng1, lat2, lng2) {
+  if (!(await mapboxQuotaOk())) return null;
+  const token = process.env.MAPBOX_TOKEN;
+  const url =
+    `https://api.mapbox.com/directions/v5/mapbox/driving-traffic/` +
+    `${Number(lng1)},${Number(lat1)};${Number(lng2)},${Number(lat2)}` +
+    `?alternatives=false&geometries=geojson&overview=full&steps=true&access_token=${encodeURIComponent(token)}`;
+  try {
+    const r = await axios.get(url, { timeout: 12000 });
+    const rt = r.data?.routes?.[0];
+    if (!rt?.geometry?.coordinates?.length) return null;
+    _mapboxCount += 1;
+    const points = downsampleRoutePoints(
+      rt.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
+      1500,
+    );
+    const steps = extractOsrmStyleSteps(rt.legs);
+    return {
+      source: 'mapbox',
+      distanceKm: Math.round((rt.distance / 1000) * 100) / 100,
+      durationMin: Math.max(1, Math.round(rt.duration / 60)),
+      points,
+      steps,
+    };
+  } catch (e) {
+    console.warn('[Routing] Mapbox:', e.response?.status || e.message);
+    return null;
+  }
+}
+
+async function osrmRoadRoute(lat1, lng1, lat2, lng2) {
+  const url =
+    `${ROUTING_URL}/route/v1/driving/${Number(lng1)},${Number(lat1)};${Number(lng2)},${Number(lat2)}` +
+    '?overview=full&geometries=geojson&alternatives=false&steps=true&annotations=false&continue_straight=true';
+  const r = await axios.get(url, {
+    timeout: 10000,
+    headers: { 'User-Agent': 'DifaBackend/1.0 (logistique agricole)' },
+  });
+  const rt = r.data?.routes?.[0];
+  if (!rt?.geometry?.coordinates?.length) return null;
+  const points = downsampleRoutePoints(
+    rt.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
+    1500,
+  );
+  const steps = extractOsrmStyleSteps(rt.legs);
   return {
-    source: 'estimate',
-    distanceKm: km,
-    durationMin: Math.max(1, Math.round((km / speed) * 60)),
-    points: [[Number(lat1), Number(lng1)], [Number(lat2), Number(lng2)]],
-    steps: [
-      { instruction: 'Départ', distanceM: 0, durationS: 0, type: 'depart', modifier: '', name: '', lat: Number(lat1), lng: Number(lng1) },
-      { instruction: 'Vous êtes arrivé à destination', distanceM: Math.round(km * 1000), durationS: Math.round((km / speed) * 3600), type: 'arrive', modifier: '', name: '', lat: Number(lat2), lng: Number(lng2) },
-    ],
+    source: 'osrm',
+    distanceKm: Math.round((rt.distance / 1000) * 100) / 100,
+    durationMin: Math.max(1, Math.round(rt.duration / 60)),
+    points,
+    steps,
   };
 }
+
+async function getRoadRoute(lat1, lng1, lat2, lng2) {
+  const key = [lat1, lng1, lat2, lng2].map((x) => Number(x).toFixed(4)).join(',') + '|v2';
+  const hit = routeCache.get(key);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.value;
+  let value = null;
+  try {
+    if (process.env.MAPBOX_TOKEN) {
+      value = await mapboxRoadRoute(lat1, lng1, lat2, lng2);
+    }
+  } catch (_) {}
+  if (!value) {
+    try {
+      value = await osrmRoadRoute(lat1, lng1, lat2, lng2);
+    } catch (e) {
+      console.warn('[Routing] OSRM:', e.message);
+    }
+  }
+  if (!value) {
+    // repli ligne droite
+    value = {
+      source: 'straight',
+      distanceKm: null,
+      durationMin: null,
+      points: [
+        [Number(lat1), Number(lng1)],
+        [Number(lat2), Number(lng2)],
+      ],
+      steps: [],
+    };
+  }
+  routeCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
 
 const validCoord = (lat, lng) =>
   Number.isFinite(Number(lat)) && Number.isFinite(Number(lng)) &&
