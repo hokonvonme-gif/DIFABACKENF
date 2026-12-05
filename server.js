@@ -1868,12 +1868,27 @@ router.post(
     const { phone } = req.body;
     const result = await pool.query('SELECT id, preferred_language FROM users WHERE phone = $1', [phone]);
     // Anti-énumération : toujours le même message, que le compte existe ou non
+    let debugOtp;
     if (result.rows.length > 0) {
       const code = generateOtpCode();
       await storeOtp(phone, code);
-      await sendOtpSms(phone, code, req.body.language || result.rows[0].preferred_language);
+      const smsSent = await sendOtpSms(
+        phone,
+        code,
+        req.body.language || result.rows[0].preferred_language,
+      );
+      // Même logique que /auth/register — auto-remplissage app en dev
+      const exposeOtp =
+        process.env.OTP_HIDE_CODE !== 'true' &&
+        (process.env.OTP_DEBUG === 'true' ||
+          (process.env.NODE_ENV !== 'production' && !smsSent) ||
+          process.env.NODE_ENV !== 'production');
+      if (exposeOtp) debugOtp = String(code);
     }
-    res.json({ message: 'Si ce numéro est enregistré, un code a été envoyé.' });
+    const payload = { message: 'Si ce numéro est enregistré, un code a été envoyé.' };
+    if (debugOtp) payload.debugOtp = debugOtp;
+    console.log(`[OTP] password/forgot debugOtp=${debugOtp || '(caché)'}`);
+    res.json(payload);
   }),
 );
 
